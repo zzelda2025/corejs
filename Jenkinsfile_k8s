@@ -1,0 +1,149 @@
+pipeline {
+    agent any
+    
+    environment {
+        // Tên cho Deployment, label, selector
+        APP_NAME_FRONTEND = "corejs-frontend"
+        APP_NAME_BACKEND = "corejs-backend"
+        
+        // Tên cho file Service (ClusterIP)
+        FRONTEND_SERVICE_NAME = "corejs-frontend"
+        BACKEND_SERVICE_NAME = "corejs-backend"
+
+        // Tên miền public cho Frontend qua Ingress
+        FRONTEND_HOST_URL = "http://nodejs.vinhthai.io.vn" 
+
+        // Đường dẫn Image & Registry URL (Tách ra để dễ sử dụng)
+        REGISTRY_URL = "register.vinhthai.io.vn" // <<< ĐÃ THÊM BIẾN MÔI TRƯỜNG MỚI
+        BACKEND_IMAGE_NAME = "${REGISTRY_URL}/vinhtechlab/corejs/corejs-backend" // <<< DÙNG BIẾN MỚI
+        FRONTEND_IMAGE_NAME = "${REGISTRY_URL}/vinhtechlab/corejs/corejs-frontend" // <<< DÙNG BIẾN MỚI
+
+        // Credentials IDs
+        K8S_CONFIG_ID = 'kubeconfig-k8s' 
+        REGISTRY_LOGIN_ID = 'devops-k8s'
+
+        K8S_NAMESPACE = 'corejs-prod'
+    }
+
+    stages {
+        stage('Stage 1: Checkout Latest Code') {
+            steps {
+                echo 'Starting to check out code...'
+                cleanWs()
+                checkout scm
+                echo "SUCCESS: Code checkout complete."
+            }
+        }
+
+        stage('Stage 2a: Build & Push Frontend') { 
+            steps {
+                echo "INFO: Logging into Registry..."
+                withCredentials([usernamePassword(credentialsId: REGISTRY_LOGIN_ID, usernameVariable: 'REG_USER', passwordVariable: 'REG_PASS')]) {
+                    // LỖI CÚ PHÁP ĐÃ ĐƯỢC FIX: Thêm khoảng trắng và sử dụng biến REGISTRY_URL
+                    sh """
+                        docker login ${REGISTRY_URL} -u ${REG_USER} -p ${REG_PASS}
+                    """
+                }
+                
+                echo "INFO: Building Frontend image..."
+                sh "docker build -t ${FRONTEND_IMAGE_NAME}:latest ./frontend" 
+                
+                echo "INFO: Pushing Frontend image..."
+                sh "docker push ${FRONTEND_IMAGE_NAME}:latest"
+
+                echo "INFO: Logging out from Registry..."
+                sh "docker logout ${REGISTRY_URL}" // Dùng biến REGISTRY_URL cho logout
+            }
+        }
+        
+        stage('Stage 2b: Build & Push Backend') { 
+            steps {
+                echo "INFO: Logging into Registry..."
+                withCredentials([usernamePassword(credentialsId: REGISTRY_LOGIN_ID, usernameVariable: 'REG_USER', passwordVariable: 'REG_PASS')]) {
+                    // LỖI CÚ PHÁP ĐÃ ĐƯỢC FIX: Thêm khoảng trắng và sử dụng biến REGISTRY_URL
+                    sh """
+                        docker login ${REGISTRY_URL} -u ${REG_USER} -p ${REG_PASS}
+                    """
+                }
+                
+                echo "INFO: Building Backend image..."
+                sh "docker build -t ${BACKEND_IMAGE_NAME}:latest ./CoreAPI"
+
+                echo "INFO: Pushing Backend image..."
+                sh "docker push ${BACKEND_IMAGE_NAME}:latest"
+
+                echo "INFO: Logging out from Registry..."
+                sh "docker logout ${REGISTRY_URL}" // Dùng biến REGISTRY_URL cho logout
+            }
+        }
+
+        stage('Stage 5: Deploy to Kubernetes') {
+            steps {
+                echo 'Starting deployment to Kubernetes cluster...'
+                
+                withCredentials([file(credentialsId: K8S_CONFIG_ID, variable: 'KUBECONFIG_FILE_PATH')]) {
+                    withEnv(["KUBECONFIG=${KUBECONFIG_FILE_PATH}"]) {
+                        
+                        echo '0. Cleaning up old resources...'
+                        // KHUYẾN NGHỊ: Giữ lại để đảm bảo việc dọn dẹp không bị lỗi trước khi apply
+                        sh "kubectl delete deployment ${APP_NAME_BACKEND} --namespace=${K8S_NAMESPACE} || true"
+                        sh "kubectl delete deployment ${APP_NAME_FRONTEND} --namespace=${K8S_NAMESPACE} || true"
+                        sh "kubectl delete service ${BACKEND_SERVICE_NAME} --namespace=${K8S_NAMESPACE} || true"
+                        sh "kubectl delete service ${FRONTEND_SERVICE_NAME} --namespace=${K8S_NAMESPACE} || true"
+                        sh "kubectl delete ingress corejs-ingress --namespace=${K8S_NAMESPACE} || true"
+
+                        echo '1. Applying Namespace and Secret...'
+                        sh "kubectl apply -f k8s/namespace.yaml || true"
+                        sh "kubectl apply -f k8s/registry-secret.yaml --namespace=${K8S_NAMESPACE}"
+
+                        echo '2. Applying Deployment, Service, and Ingress...'
+                        // Sử dụng apply thay vì delete/apply là đủ, nhưng tôi giữ nguyên các bước apply của bạn
+                        sh "kubectl apply -f k8s/backend-service.yaml --namespace=${K8S_NAMESPACE}"
+                        sh "kubectl apply -f k8s/backend-deployment.yaml --namespace=${K8S_NAMESPACE}"
+                        sh "kubectl apply -f k8s/frontend-service.yaml --namespace=${K8S_NAMESPACE}"
+                        sh "kubectl apply -f k8s/frontend-deployment.yaml --namespace=${K8S_NAMESPACE}"
+                        sh "kubectl apply -f k8s/ingress.yaml --namespace=${K8S_NAMESPACE}"
+
+                        echo '3. Waiting 5 seconds...'
+                        sh "sleep 5" 
+
+                        echo '4. Waiting for deployment to complete...'
+                        sh "kubectl rollout status deployment/${APP_NAME_BACKEND} --namespace=${K8S_NAMESPACE}"
+                        sh "kubectl rollout status deployment/${APP_NAME_FRONTEND} --namespace=${K8S_NAMESPACE}"
+                        
+                        echo '5. Getting Service Access URLs...'
+                        script {
+                            echo "----------------------------------------------------"
+                            
+                            def backendClusterIP = sh(
+                                script: "kubectl get svc ${BACKEND_SERVICE_NAME} -n ${K8S_NAMESPACE} -o jsonpath='{.spec.clusterIP}'",
+                                returnStdout: true
+                            ).trim()
+                            def backendPort = sh(
+                                script: "kubectl get svc ${BACKEND_SERVICE_NAME} -n ${K8S_NAMESPACE} -o jsonpath='{.spec.ports[0].port}'",
+                                returnStdout: true
+                            ).trim()
+                            
+                            echo "✅ Backend (ClusterIP): http://${backendClusterIP}:${backendPort} (Chỉ truy cập được bên trong cluster K8s)"
+                            echo "✅ Frontend (Ingress): ${FRONTEND_HOST_URL} (Truy cập từ bên ngoài qua Load Balancer/NPM)"
+                            
+                            echo "----------------------------------------------------"
+                        }
+                    }
+                }
+            }
+        }
+    } // End of stages
+    
+    post {
+        always {
+            echo 'Pipeline has finished (Regardless of success or failure).'
+        }
+        success {
+            echo '✅ SUCCESS: Pipeline completed successfully!'
+        }
+        failure {
+            echo '❌ FAILED: Pipeline failed.'
+        }
+    } // End of post
+}
